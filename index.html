@@ -1,0 +1,514 @@
+"""
+Hand Tracking Filter - Flying Love & High-FPS Async
+===================================================
+Filter kamera berbasis gestur tangan (OpenCV + MediaPipe Tasks, mode async).
+
+Gestur -> Efek
+  * Kepalkan tangan (fist)                 -> EXTREME THUNDERSTORM (hujan + petir)
+  * Bentuk hati pakai dua tangan           -> FLYING LOVE STREAM (hati melayang)
+  * Dua telapak tangan terbuka             -> CYBERPUNK LASER CLUB (laser + equalizer)
+  * Selain itu                             -> hanya skeleton tangan
+
+Kontrol: [M] mirror on/off | [0] matikan efek paksa | [1][2][3] paksa efek | [Q]/[ESC] keluar
+"""
+
+import os
+import math
+import time
+import random
+import threading
+import urllib.request
+
+import cv2
+import numpy as np
+
+# ----------------------------------------------------------------------------
+# Konfigurasi
+# ----------------------------------------------------------------------------
+WINDOW_NAME = "Hand Tracking Filter - Flying Love & High-FPS Async"
+CAM_INDEX = 0
+CAM_W, CAM_H = 1280, 720
+MODEL_PATH = "hand_landmarker.task"
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
+)
+
+HOLD_FRAMES = 3       # gestur harus stabil sekian frame sebelum efek aktif
+RELEASE_SEC = 0.35    # efek tetap hidup sekian detik setelah gestur hilang
+
+# koneksi skeleton tangan MediaPipe (21 titik)
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
+]
+
+
+# ----------------------------------------------------------------------------
+# Util: model & kamera
+# ----------------------------------------------------------------------------
+def ensure_model(path=MODEL_PATH):
+    if not os.path.exists(path):
+        print("Mengunduh model hand_landmarker.task ...")
+        urllib.request.urlretrieve(MODEL_URL, path)
+        print("Selesai.")
+    return path
+
+
+class CameraThread:
+    """Baca kamera di thread terpisah supaya FPS tinggi (selalu ambil frame terbaru)."""
+
+    def __init__(self, index=CAM_INDEX, w=CAM_W, h=CAM_H):
+        self.cap = cv2.VideoCapture(index)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.lock = threading.Lock()
+        self.frame = None
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            ok, f = self.cap.read()
+            if ok:
+                with self.lock:
+                    self.frame = f
+
+    def read(self):
+        with self.lock:
+            f = self.frame
+            self.frame = None
+        return f
+
+    def release(self):
+        self.running = False
+        self.thread.join(timeout=1)
+        self.cap.release()
+
+
+class AsyncHandDetector:
+    """MediaPipe HandLandmarker mode LIVE_STREAM (async, non-blocking)."""
+
+    def __init__(self, model_path):
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        self.mp = mp
+        self.lock = threading.Lock()
+        self.latest = []          # list landmark (tiap tangan: list 21 (x,y) normalized)
+        self._last_ts = 0
+
+        options = vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=model_path),
+            running_mode=vision.RunningMode.LIVE_STREAM,
+            num_hands=2,
+            min_hand_detection_confidence=0.5,
+            min_hand_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+            result_callback=self._on_result,
+        )
+        self.landmarker = vision.HandLandmarker.create_from_options(options)
+
+    def _on_result(self, result, output_image, timestamp_ms):
+        hands = []
+        for lms in result.hand_landmarks:
+            hands.append([(p.x, p.y) for p in lms])
+        with self.lock:
+            self.latest = hands
+
+    def submit(self, frame_bgr):
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        mp_image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb)
+        ts = int(time.monotonic() * 1000)
+        if ts <= self._last_ts:       # timestamp wajib naik terus
+            ts = self._last_ts + 1
+        self._last_ts = ts
+        self.landmarker.detect_async(mp_image, ts)
+
+    def get(self):
+        with self.lock:
+            return list(self.latest)
+
+    def close(self):
+        self.landmarker.close()
+
+
+# ----------------------------------------------------------------------------
+# Deteksi gestur
+# ----------------------------------------------------------------------------
+def to_px(hand, w, h):
+    return [(x * w, y * h) for x, y in hand]
+
+
+def _d(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def fingers_extended(pts):
+    """Return [thumb, index, middle, ring, pinky] -> True kalau lurus (tak bergantung rotasi)."""
+    wrist = pts[0]
+    res = []
+    # jempol: ujung lebih jauh dari pangkal kelingking dibanding sendi IP
+    res.append(_d(pts[4], pts[17]) > _d(pts[3], pts[17]) * 1.05)
+    for tip, pip in ((8, 6), (12, 10), (16, 14), (20, 18)):
+        res.append(_d(pts[tip], wrist) > _d(pts[pip], wrist) * 1.1)
+    return res
+
+
+def hand_size(pts):
+    return _d(pts[0], pts[9]) + 1e-6
+
+
+def is_fist(pts):
+    ext = fingers_extended(pts)
+    return not any(ext[1:])
+
+
+def is_open_palm(pts):
+    ext = fingers_extended(pts)
+    return all(ext[1:]) and ext[0]
+
+
+def heart_center(hands_px):
+    """Dua tangan membentuk hati: ujung jempol & ujung telunjuk kedua tangan saling dekat."""
+    if len(hands_px) < 2:
+        return None
+    a, b = hands_px[0], hands_px[1]
+    thr = 0.9 * min(hand_size(a), hand_size(b))
+    if _d(a[4], b[4]) < thr and _d(a[8], b[8]) < thr:
+        cx = (a[4][0] + b[4][0] + a[8][0] + b[8][0]) / 4
+        cy = (a[4][1] + b[4][1] + a[8][1] + b[8][1]) / 4
+        return (cx, cy)
+    return None
+
+
+def classify(hands_px):
+    """Return (mode, love_center). mode: NONE / RAIN / LOVE / DISCO."""
+    if not hands_px:
+        return "NONE", None
+    hc = heart_center(hands_px)
+    if hc is not None:
+        return "LOVE", hc
+    if len(hands_px) == 2 and all(is_open_palm(h) for h in hands_px):
+        return "DISCO", None
+    if any(is_fist(h) for h in hands_px):
+        return "RAIN", None
+    return "NONE", None
+
+
+class GestureStabilizer:
+    """Debounce: cegah efek berkedip karena deteksi tidak stabil."""
+
+    def __init__(self):
+        self.mode = "NONE"
+        self.cand = "NONE"
+        self.count = 0
+        self.last_seen = 0.0
+
+    def update(self, raw_mode):
+        now = time.time()
+        if raw_mode == self.cand:
+            self.count += 1
+        else:
+            self.cand, self.count = raw_mode, 1
+
+        if raw_mode != "NONE":
+            self.last_seen = now
+
+        if self.cand != "NONE" and self.count >= HOLD_FRAMES:
+            self.mode = self.cand
+        elif self.mode != "NONE" and now - self.last_seen > RELEASE_SEC:
+            self.mode = "NONE"
+        return self.mode
+
+
+# ----------------------------------------------------------------------------
+# Efek visual
+# ----------------------------------------------------------------------------
+def glow(layer, sigma=9):
+    small = cv2.resize(layer, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigma / 4)
+    big = cv2.resize(small, (layer.shape[1], layer.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return cv2.add(layer, big)
+
+
+def put_title(frame, text, color):
+    cv2.putText(frame, text, (22, 44), cv2.FONT_HERSHEY_DUPLEX, 0.9, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(frame, text, (22, 44), cv2.FONT_HERSHEY_DUPLEX, 0.9, color, 2, cv2.LINE_AA)
+
+
+# --- Hujan + petir -----------------------------------------------------------
+class RainEffect:
+    def __init__(self, n=220):
+        self.n = n
+        self.drops = None
+        self.flash = 0.0
+        self.bolt = None
+
+    def _init(self, w, h):
+        self.drops = np.column_stack([
+            np.random.rand(self.n) * w,
+            np.random.rand(self.n) * h,
+            np.random.uniform(18, 40, self.n),    # kecepatan
+            np.random.uniform(10, 26, self.n),    # panjang
+        ])
+
+    def _make_bolt(self, w, h):
+        x, y = random.uniform(0.15, 0.85) * w, 0
+        pts = [(int(x), int(y))]
+        while y < h * random.uniform(0.45, 0.8):
+            x += random.uniform(-45, 45)
+            y += random.uniform(30, 60)
+            pts.append((int(x), int(y)))
+        return pts
+
+    def apply(self, frame, k=1.0):
+        h, w = frame.shape[:2]
+        if self.drops is None:
+            self._init(w, h)
+
+        tint = np.full_like(frame, (170, 90, 30))                # BGR kebiruan
+        base = cv2.addWeighted(frame, 1 - 0.45 * k, tint, 0.45 * k, -25 * k)
+
+        layer = np.zeros_like(frame)
+        d = self.drops
+        d[:, 1] += d[:, 2]
+        d[:, 0] -= d[:, 2] * 0.25
+        out = (d[:, 1] > h) | (d[:, 0] < 0)
+        d[out, 0] = np.random.rand(out.sum()) * w * 1.2
+        d[out, 1] = -d[out, 3]
+        for x, y, _, ln in d:
+            cv2.line(layer, (int(x), int(y)), (int(x + ln * 0.25), int(y - ln)),
+                     (235, 235, 235), 1, cv2.LINE_AA)
+
+        # petir acak
+        if self.flash <= 0 and random.random() < 0.025:
+            self.flash = 1.0
+            self.bolt = self._make_bolt(w, h)
+        if self.flash > 0:
+            if self.bolt:
+                cv2.polylines(layer, [np.array(self.bolt, np.int32)], False, (255, 255, 255), 3, cv2.LINE_AA)
+            base = cv2.addWeighted(base, 1 - 0.55 * self.flash, np.full_like(base, 255), 0.55 * self.flash, 0)
+            self.flash -= 0.18
+
+        out_frame = cv2.add(base, glow(layer, 8))
+        put_title(out_frame, "FILTER: EXTREME THUNDERSTORM", (255, 230, 200))
+        return out_frame
+
+
+# --- Hati melayang -----------------------------------------------------------
+_t = np.linspace(0, 2 * math.pi, 48)
+HEART = np.column_stack([
+    16 * np.sin(_t) ** 3,
+    -(13 * np.cos(_t) - 5 * np.cos(2 * _t) - 2 * np.cos(3 * _t) - np.cos(4 * _t)),
+]) / 17.0
+
+
+class LoveEffect:
+    def __init__(self, max_particles=140):
+        self.p = []   # tiap partikel: [x, y, vx, vy, size, life, hue]
+        self.max = max_particles
+
+    def _spawn(self, x, y, n):
+        for _ in range(n):
+            if len(self.p) >= self.max:
+                break
+            self.p.append([
+                x + random.uniform(-40, 40), y + random.uniform(-20, 20),
+                random.uniform(-1.2, 1.2), random.uniform(-4.5, -1.5),
+                random.uniform(8, 26), 1.0, random.choice([(255, 60, 255), (200, 80, 255), (255, 120, 255)]),
+            ])
+
+    def apply(self, frame, center, hands_px, k=1.0):
+        h, w = frame.shape[:2]
+        tint = np.full_like(frame, (200, 60, 255))               # pink
+        base = cv2.addWeighted(frame, 1 - 0.40 * k, tint, 0.40 * k, 10 * k)
+
+        # spawn: dari pusat hati + dari ujung jari tiap tangan + dari bawah layar
+        if center:
+            self._spawn(center[0], center[1], 5)
+        for hp in hands_px:
+            self._spawn(hp[9][0], hp[9][1], 2)
+        self._spawn(random.uniform(0, w), h + 10, 2)
+
+        layer = np.zeros_like(frame)
+        alive = []
+        for q in self.p:
+            q[0] += q[2] + math.sin(q[5] * 9 + q[4]) * 0.8
+            q[1] += q[3]
+            q[5] -= 0.012
+            if q[5] > 0 and -40 < q[1] < h + 40:
+                pts = (HEART * q[4] + (q[0], q[1])).astype(np.int32)
+                col = tuple(int(c * min(1.0, q[5] * 1.6)) for c in q[6])
+                cv2.fillPoly(layer, [pts], col, cv2.LINE_AA)
+                cv2.polylines(layer, [pts], True, (255, 255, 255), 1, cv2.LINE_AA)
+                alive.append(q)
+        self.p = alive
+
+        out = cv2.add(base, glow(layer, 12))
+        put_title(out, "FILTER: FLYING LOVE STREAM", (255, 180, 255))
+        return out
+
+
+# --- Cyberpunk laser club ---------------------------------------------------
+class DiscoEffect:
+    def __init__(self, bars=28):
+        self.bars = np.zeros(bars)
+        self.target = np.random.rand(bars)
+        self.t0 = time.time()
+
+    def apply(self, frame, k=1.0):
+        h, w = frame.shape[:2]
+        t = time.time() - self.t0
+        hue = int((t * 40) % 180)
+
+        hsv = np.full_like(frame, (hue, 255, 255))
+        color = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        base = cv2.addWeighted(frame, 1 - 0.38 * k, color, 0.38 * k, -15 * k)
+
+        layer = np.zeros_like(frame)
+        # laser dari bola disko
+        cx, cy = w // 2, 38
+        n = 9
+        for i in range(n):
+            ang = math.pi / 2 + math.sin(t * 1.7 + i * 0.9) * 1.0 + (i - n / 2) * 0.22
+            L = h * 1.6
+            ex, ey = int(cx + math.cos(ang) * L), int(cy + math.sin(ang) * L)
+            hh = int((hue + i * 20) % 180)
+            c = cv2.cvtColor(np.uint8([[[hh, 255, 255]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            cv2.line(layer, (cx, cy), (ex, ey), tuple(int(v) for v in c), 3, cv2.LINE_AA)
+
+        # bola disko
+        cv2.circle(layer, (cx, cy), 20, (255, 255, 255), -1, cv2.LINE_AA)
+        for a in range(0, 360, 45):
+            r = math.radians(a + t * 90)
+            cv2.line(layer, (cx, cy), (int(cx + 20 * math.cos(r)), int(cy + 20 * math.sin(r))), (80, 80, 80), 1)
+
+        # equalizer
+        if random.random() < 0.3:
+            self.target = np.random.rand(len(self.bars))
+        self.bars += (self.target - self.bars) * 0.35
+        bw = w / len(self.bars)
+        for i, v in enumerate(self.bars):
+            bh = int(v * h * 0.28) + 4
+            hh = int((hue + i * 6) % 180)
+            c = cv2.cvtColor(np.uint8([[[hh, 255, 255]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            cv2.rectangle(layer, (int(i * bw + 2), h - bh), (int((i + 1) * bw - 2), h), tuple(int(x) for x in c), -1)
+
+        out = cv2.add(base, glow(layer, 10))
+        # border berwarna
+        cv2.rectangle(out, (0, 0), (w - 1, h - 1), (0, 255, 120), 4)
+        put_title(out, "FILTER: CYBERPUNK LASER CLUB", (255, 255, 120))
+        return out
+
+
+# ----------------------------------------------------------------------------
+# Gambar skeleton
+# ----------------------------------------------------------------------------
+SKELETON_COLORS = {
+    "NONE": (0, 255, 255),      # kuning
+    "RAIN": (255, 200, 120),
+    "LOVE": (255, 150, 255),
+    "DISCO": (120, 255, 120),
+}
+
+
+def draw_skeleton(frame, hands_px, mode):
+    col = SKELETON_COLORS.get(mode, (0, 255, 255))
+    for pts in hands_px:
+        ip = [(int(x), int(y)) for x, y in pts]
+        for a, b in HAND_CONNECTIONS:
+            cv2.line(frame, ip[a], ip[b], col, 2, cv2.LINE_AA)
+        for p in ip:
+            cv2.circle(frame, p, 3, (255, 255, 255), -1, cv2.LINE_AA)
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def main():
+    detector = AsyncHandDetector(ensure_model())
+    cam = CameraThread()
+    stab = GestureStabilizer()
+    rain, love, disco = RainEffect(), LoveEffect(), DiscoEffect()
+
+    mirrored = True
+    forced = None          # None = otomatis dari gestur
+    intensity = 0.0
+    fps = 0.0
+    prev = time.time()
+    last_center = None
+
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+
+    try:
+        while True:
+            frame = cam.read()
+            if frame is None:
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+                continue
+
+            if mirrored:
+                frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+
+            detector.submit(frame)                       # async, tidak menunggu hasil
+            hands_px = [to_px(hd, w, h) for hd in detector.get()]
+
+            raw_mode, center = classify(hands_px)
+            mode = forced or stab.update(raw_mode)
+            if center:
+                last_center = center
+
+            # transisi halus
+            target = 1.0 if mode != "NONE" else 0.0
+            intensity += (target - intensity) * 0.35
+
+            if mode == "RAIN":
+                out = rain.apply(frame, intensity)
+            elif mode == "LOVE":
+                out = love.apply(frame, center or last_center, hands_px, intensity)
+            elif mode == "DISCO":
+                out = disco.apply(frame, intensity)
+            else:
+                out = frame
+                love.p.clear()
+
+            draw_skeleton(out, hands_px, mode)
+
+            now = time.time()
+            fps = fps * 0.9 + (1.0 / max(now - prev, 1e-6)) * 0.1
+            prev = now
+            hud = f"FPS: {fps:4.1f} (Async) | [M] Mirror: {'ON' if mirrored else 'OFF'} | [Q] Keluar"
+            cv2.putText(out, hud, (16, h - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(out, hud, (16, h - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+
+            cv2.imshow(WINDOW_NAME, out)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            elif key == ord("m"):
+                mirrored = not mirrored
+            elif key == ord("0"):
+                forced = None
+            elif key == ord("1"):
+                forced = "RAIN"
+            elif key == ord("2"):
+                forced = "LOVE"
+            elif key == ord("3"):
+                forced = "DISCO"
+    finally:
+        cam.release()
+        detector.close()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
